@@ -27,6 +27,7 @@
 ### Fixed
 
 - A tool call a Python eval cell stopped waiting on (its own `asyncio.wait_for` timeout, the cell's timeout, an interrupt) or left running when it ended is now cancelled, as a JS cell's is. Before, it kept running unobserved, and a call held by an extension's `tool_call` approval dialog still ran if that dialog was answered Yes after the cell had moved on.
+- An extension's `ui.confirm` with a `timeout` now declines when nobody answers in time, as in RPC and ACP. In the interactive UI the countdown picked the highlighted option, Yes, so an unanswered approval approved itself.
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.
 - On Bun 1.5, an npm-installed omp no longer exits mid-startup when an extension imports `@oh-my-pi/pi-natives` ([#23748](https://github.com/can1357/oh-my-pi/pull/23748) by [@H4vC](https://github.com/H4vC)).
