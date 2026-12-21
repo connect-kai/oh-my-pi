@@ -643,6 +643,39 @@ describe("ExtensionUiController custom view", () => {
 	});
 });
 
+describe("ExtensionUiController confirm", () => {
+	it("declines when its countdown runs out, though Yes is the highlighted option", async () => {
+		const h = makeHarness();
+		const onTimeout = vi.fn();
+		const answer = await h.controller.showHookConfirm("Write Approval", "Delete the flag?", {
+			timeout: 20,
+			onTimeout,
+		});
+		expect(answer).toBe(false);
+		expect(onTimeout).toHaveBeenCalledTimes(1);
+		expect(h.screen()).not.toContain("Write Approval");
+	});
+
+	it("declines and closes when its signal aborts, and a later Enter answers nothing", async () => {
+		const h = makeHarness();
+		const abort = new AbortController();
+		const pending = h.controller.showHookConfirm("Write Approval", "Delete the flag?", { signal: abort.signal });
+		expect(h.screen()).toContain("Write Approval");
+		abort.abort();
+		expect(await pending).toBe(false);
+		expect(h.screen()).not.toContain("Write Approval");
+		h.press("enter");
+		expect(h.composerFocused()).toBe(true);
+	});
+
+	it("approves when Enter picks the highlighted Yes before any countdown ends", async () => {
+		const h = makeHarness();
+		const pending = h.controller.showHookConfirm("Write Approval", "Delete the flag?", { timeout: 60_000 });
+		h.press("enter");
+		expect(await pending).toBe(true);
+	});
+});
+
 describe("ExtensionUiController tool approval", () => {
 	const prompt = {
 		full: "Allow tool: bash\nCommand: rm -rf build",

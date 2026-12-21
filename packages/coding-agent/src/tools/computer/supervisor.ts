@@ -497,9 +497,8 @@ export class ComputerSupervisor implements ComputerController {
 			// The run has no time left to wait in; a prompt would close before anyone could answer it.
 			verdict = "unanswered";
 		} else {
-			// The prompt closes before the run's deadline, so the script hears that nobody answered. The deadline
-			// aborts the dialog rather than riding its `timeout` option: a timed-out TUI confirm picks its
-			// highlighted option, which is Yes.
+			// The prompt closes before the run's deadline, so the script hears that nobody answered: the deadline
+			// aborts the dialog, which a host's own countdown (`timeout`) would not tie to this run.
 			const deadline = AbortSignal.timeout(message.timeoutMs);
 			const signal = AbortSignal.any([controller.signal, deadline]);
 			let approved = false;

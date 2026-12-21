@@ -1604,18 +1604,33 @@ export class ExtensionUiController {
 		this.ctx.hookSelector = undefined;
 	}
 
-	/** Show a Yes/No confirmation dialog for hooks; it reports a `permission` unless `extra.kind` says otherwise. */
+	/**
+	 * Show a Yes/No confirmation dialog for hooks; it reports a `permission` unless `extra.kind` says otherwise.
+	 * A countdown (`timeout`) that runs out declines, as RPC and ACP hosts do: the selector's own expiry picks the
+	 * highlighted option, which for a confirm is Yes, so an unanswered request would approve itself.
+	 */
 	async showHookConfirm(
 		title: string,
 		message: string,
 		dialogOptions?: InteractiveSelectorDialogOptions,
 		extra?: { kind?: DialogKind },
 	): Promise<boolean> {
-		const result = await this.showHookSelector(`${title}\n${message}`, ["Yes", "No"], dialogOptions, {
-			kind: extra?.kind ?? "permission",
-			confirm: true,
-		});
-		return result === "Yes";
+		let expired = false;
+		const result = await this.showHookSelector(
+			`${title}\n${message}`,
+			["Yes", "No"],
+			dialogOptions?.timeout
+				? {
+						...dialogOptions,
+						onTimeout: () => {
+							expired = true;
+							dialogOptions.onTimeout?.();
+						},
+					}
+				: dialogOptions,
+			{ kind: extra?.kind ?? "permission", confirm: true },
+		);
+		return !expired && result === "Yes";
 	}
 
 	/** Show a text input for hooks; it reports a `question` unless `extra.kind` says otherwise. */
