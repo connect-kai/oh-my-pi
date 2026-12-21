@@ -15,7 +15,7 @@ const text = (value: string): AgentToolResult => ({ content: [{ type: "text", te
 
 function fakeTool(
 	name: string,
-	execute: (args: unknown) => Promise<AgentToolResult>,
+	execute: (args: unknown, signal?: AbortSignal) => Promise<AgentToolResult>,
 	parameters: object = { type: "object" },
 ): AgentTool {
 	return {
@@ -23,8 +23,20 @@ function fakeTool(
 		label: name,
 		description: name,
 		parameters,
-		execute: (_id: string, args: unknown) => execute(args),
+		execute: (_id: string, args: unknown, signal?: AbortSignal) => execute(args, signal),
 	} as unknown as AgentTool;
+}
+
+/** A tool that runs until its signal aborts (as a call held by an approval dialog does), reporting that signal. */
+function untilAborted() {
+	const started = Promise.withResolvers<AbortSignal>();
+	const tool = fakeTool("held", (_args, signal) => {
+		started.resolve(signal!);
+		const { promise, reject } = Promise.withResolvers<AgentToolResult>();
+		signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+		return promise;
+	});
+	return { tool, started: started.promise };
 }
 
 async function call(body: Record<string, unknown>, token?: string): Promise<Response> {
@@ -37,12 +49,16 @@ async function call(body: Record<string, unknown>, token?: string): Promise<Resp
 }
 
 /** Registers `tools` under a fresh session id; returns that id and the unregister hook. */
-function register(tools: AgentTool[], emitStatus?: (event: { op: string }) => void) {
+function register(
+	tools: AgentTool[],
+	emitStatus?: (event: { op: string }) => void,
+	entry: { signal?: AbortSignal; shieldedSignal?: AbortSignal } = {},
+) {
 	const session = `session-${crypto.randomUUID()}`;
 	const toolSession = {
 		getToolByName: (name: string) => tools.find(tool => tool.name === name),
 	} as unknown as ToolSession;
-	const unregister = registerPyToolBridge(session, "run", { toolSession, emitStatus });
+	const unregister = registerPyToolBridge(session, "run", { toolSession, emitStatus, ...entry });
 	return {
 		session,
 		unregister,
@@ -154,6 +170,39 @@ else:
 			expect(statusEvents.filter(event => !isEvalTimeoutControlEvent(event)).map(event => event.op)).toEqual([
 				"read",
 			]);
+		} finally {
+			unregister();
+		}
+	});
+
+	it("cancels a call still running when its cell ends, so it can never run on afterwards", async () => {
+		const turn = new AbortController();
+		const { tool, started } = untilAborted();
+		const { callTool, unregister } = register([tool], undefined, { signal: turn.signal });
+		const response = callTool("held").then(res => res.json());
+		const signal = await started;
+		expect(signal.aborted).toBe(false);
+		unregister();
+		expect(signal.aborted).toBe(true);
+		expect(turn.signal.aborted).toBe(false);
+		expect(await response).toEqual({ ok: false, error: "eval cell ended before its bridged call settled" });
+		// The ended cell takes no new calls either.
+		expect(await (await callTool("held")).json()).toMatchObject({ ok: false });
+	});
+
+	it("cancels a call the cell stopped waiting on when the cell is interrupted or times out", async () => {
+		const interrupt = new AbortController();
+		const { tool, started } = untilAborted();
+		const { callTool, unregister } = register([tool], undefined, { shieldedSignal: interrupt.signal });
+		try {
+			const response = callTool("held").then(res => res.json());
+			const signal = await started;
+			interrupt.abort();
+			expect(signal.aborted).toBe(true);
+			expect(await response).toEqual({
+				ok: false,
+				error: 'bridge call "held" aborted: eval cell was interrupted',
+			});
 		} finally {
 			unregister();
 		}

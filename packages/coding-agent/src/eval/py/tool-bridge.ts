@@ -52,6 +52,8 @@ interface BridgeServer {
 }
 
 const registrations = new Map<string, PyToolBridgeEntry>();
+/** Each registered execution's bridged calls still running; gone once its registration ends. */
+const inflightCalls = new WeakMap<PyToolBridgeEntry, Set<AbortController>>();
 let serverPromise: Promise<BridgeServer> | null = null;
 
 function markExpectedBridgeShutdownError(error: unknown): error is Error {
@@ -82,29 +84,45 @@ function markExpectedBridgeShutdownError(error: unknown): error is Error {
  * is that the tool observes its own abort and rejects; the race only matters
  * for tools that ignore the signal, keeping the kernel unwinding promptly
  * instead of being hard-killed.
+ *
+ * A call never outlives its caller: once the host stops waiting on it (the
+ * shielded abort) or its execution ends, it is cancelled as well, as a JS
+ * cell's are. Otherwise an abandoned call keeps running unobserved, and one
+ * held by a `tool_call` hook's approval dialog would still run if that dialog
+ * were answered after the cell had given up on it.
  */
 async function callSessionToolPromptOnAbort(name: string, args: unknown, entry: PyToolBridgeEntry): Promise<unknown> {
+	const calls = inflightCalls.get(entry);
+	if (!calls) throw new Error(`bridge call ${JSON.stringify(name)} rejected: its eval cell has ended`);
 	if (entry.abortRequested?.()) {
 		throw new Error(`bridge call ${JSON.stringify(name)} aborted: eval cell was interrupted`);
 	}
+	const own = new AbortController();
+	calls.add(own);
 	const call = callSessionTool(name, args, {
 		session: entry.toolSession,
 		parentToolCallId: entry.parentToolCallId,
-		signal: entry.signal,
+		signal: entry.signal ? AbortSignal.any([entry.signal, own.signal]) : own.signal,
 		cellTimeoutMs: entry.cellTimeoutMs,
 		emitStatus: entry.emitStatus,
 		onText: entry.onText,
 		onFileChange: entry.onFileChange,
 		touchLog: entry.touchLog,
-	});
+	}).finally(() => calls.delete(own));
 	const signal = entry.shieldedSignal ?? entry.signal;
 	if (!signal) return await call;
+	const interrupted = () => new Error(`bridge call ${JSON.stringify(name)} aborted: eval cell was interrupted`);
 	if (signal.aborted) {
+		own.abort(interrupted());
 		void call.catch(() => {});
-		throw new Error(`bridge call ${JSON.stringify(name)} aborted: eval cell was interrupted`);
+		throw interrupted();
 	}
 	const { promise: aborted, reject } = Promise.withResolvers<never>();
-	const onAbort = () => reject(new Error(`bridge call ${JSON.stringify(name)} aborted: eval cell was interrupted`));
+	const onAbort = () => {
+		const error = interrupted();
+		own.abort(error);
+		reject(error);
+	};
 	signal.addEventListener("abort", onAbort, { once: true });
 	try {
 		return await Promise.race([call, aborted]);
@@ -213,26 +231,35 @@ export async function ensurePyToolBridge(): Promise<PyToolBridgeInfo> {
 	}
 }
 
-/**
- * Register a tool session for the duration of one execution. The returned
- * function MUST be called to remove the entry once execution finishes.
- */
 function bridgeRegistrationKey(sessionId: string, runId: string): string {
 	return `${sessionId}:${runId}`;
 }
 
+/**
+ * Register a tool session for the duration of one execution. The returned
+ * function MUST be called to remove the entry once execution finishes; it
+ * cancels the execution's bridged calls still running (a task the cell left
+ * behind, a call the cell stopped awaiting), so none outlives the cell.
+ */
 export function registerPyToolBridge(sessionId: string, runId: string, entry: PyToolBridgeEntry): () => void {
 	const key = bridgeRegistrationKey(sessionId, runId);
 	registrations.set(key, entry);
+	inflightCalls.set(entry, new Set());
 	return () => {
 		if (registrations.get(key) === entry) {
 			registrations.delete(key);
 		}
+		const calls = inflightCalls.get(entry);
+		inflightCalls.delete(entry);
+		if (!calls) return;
+		const ended = new Error("eval cell ended before its bridged call settled");
+		for (const call of calls) call.abort(ended);
 	};
 }
 
 /** Stop the bridge and clear registrations. Test-only / shutdown helper. */
 export async function disposePyToolBridge(): Promise<void> {
+	for (const entry of registrations.values()) inflightCalls.delete(entry);
 	registrations.clear();
 	const pending = serverPromise;
 	serverPromise = null;
